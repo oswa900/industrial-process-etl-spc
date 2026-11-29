@@ -249,3 +249,9 @@ with tab3:
     with col_a2:
         st.markdown("**Resumen Gold Layer (Últimos días)**")
         st.dataframe(gold_df.sort_values("date", ascending=False).head(15), use_container_width=True)
+        st.download_button(
+            "Exportar Gold Layer (CSV)",
+            data=gold_df.to_csv(index=False).encode("utf-8"),
+            file_name="gold_station_daily.csv",
+            mime="text/csv",
+        )
