@@ -29,6 +29,13 @@ def compute_spc_stats(df_station: pd.DataFrame, station_id: str) -> dict:
     df_out = df_station.copy()
     df_out["out_of_control"] = (df_out["measurement_mm"] > ucl) | (df_out["measurement_mm"] < lcl)
 
+    # Western Electric Rule 2: 7+ puntos consecutivos del mismo lado de la media
+    above = (df_out["measurement_mm"] > mean).astype(int)
+    below = (df_out["measurement_mm"] < mean).astype(int)
+    run_above = above.groupby((above != above.shift()).cumsum()).cumsum() >= 7
+    run_below = below.groupby((below != below.shift()).cumsum()).cumsum() >= 7
+    df_out["run_rule_violation"] = run_above | run_below
+
     return {
         "mean": mean,
         "std": std,
