@@ -1,12 +1,14 @@
 """
 Pipeline ETL Medallion (Bronze -> Silver -> Gold) en SQLite.
 - Bronze: Ingesta exacta del CSV crudo.
-- Silver: Limpieza, estandarización, deduplicación y cuarentena de anomalías físicas.
-- Gold: Agregados diarios por estación y turno + Auditoría de Calidad de Datos (DQ).
+- Silver: Limpieza, estandarización, deduplicación, Z-score y cuarentena trazable.
+- Gold: Agregados diarios por estación/turno con PPM, media móvil 3D y reporte automático.
 """
 
 import sqlite3
+from datetime import datetime
 from pathlib import Path
+import numpy as np
 import pandas as pd
 
 from src.generate_raw_logs import STATIONS
@@ -14,6 +16,7 @@ from src.generate_raw_logs import STATIONS
 BASE_DIR = Path(__file__).resolve().parent.parent
 RAW_CSV = BASE_DIR / "data" / "raw" / "station_logs_raw.csv"
 DB_PATH = BASE_DIR / "data" / "process_analytics.db"
+REPORT_PATH = BASE_DIR / "reports" / "etl_summary.md"
 
 
 def run_etl(raw_csv: Path = RAW_CSV, db_path: Path = DB_PATH) -> dict:
@@ -25,52 +28,51 @@ def run_etl(raw_csv: Path = RAW_CSV, db_path: Path = DB_PATH) -> dict:
     with sqlite3.connect(db_path) as conn:
         df_raw.to_sql("bronze_logs", conn, if_exists="replace", index=False)
 
-    # --- SILVER (Limpieza & Cuarentena) ---
+    # --- SILVER (Limpieza & Cuarentena Trazable) ---
     df = df_raw.copy()
     audit_records = []
+    quarantine_frames = []
+
+    def quarantine(mask: pd.Series, reason: str) -> None:
+        nonlocal df
+        if mask.any():
+            q = df[mask].copy()
+            q["rejection_reason"] = reason
+            quarantine_frames.append(q)
+            audit_records.append({"rule": reason, "rejected_rows": int(mask.sum())})
+            df = df[~mask].copy()
 
     # 1. Estandarizar texto
     df["station_id"] = df["station_id"].astype(str).str.strip().str.upper()
     df["shift"] = df["shift"].astype(str).str.strip()
 
     # 2. Deduplicar por batch_id
-    dup_mask = df.duplicated(subset=["batch_id"], keep="first")
-    if dup_mask.any():
-        audit_records.append({"rule": "Duplicate batch_id", "rejected_rows": int(dup_mask.sum())})
-        df = df[~dup_mask].copy()
+    quarantine(df.duplicated(subset=["batch_id"], keep="first"), "Duplicate batch_id")
 
     # 3. Parsear fechas mixtas
     df["timestamp"] = pd.to_datetime(df["timestamp"], format="mixed", dayfirst=True, errors="coerce")
-    bad_ts = df["timestamp"].isna()
-    if bad_ts.any():
-        audit_records.append({"rule": "Invalid timestamp", "rejected_rows": int(bad_ts.sum())})
-        df = df[~bad_ts].copy()
+    quarantine(df["timestamp"].isna(), "Invalid timestamp")
 
     # 4. Convertir numéricos y filtrar nulos
     df["measurement_mm"] = pd.to_numeric(df["measurement_mm"], errors="coerce")
     df["cycle_time_sec"] = pd.to_numeric(df["cycle_time_sec"], errors="coerce")
-    null_mask = df["measurement_mm"].isna() | df["cycle_time_sec"].isna()
-    if null_mask.any():
-        audit_records.append({"rule": "Null measurement or cycle_time", "rejected_rows": int(null_mask.sum())})
-        df = df[~null_mask].copy()
+    quarantine(df["measurement_mm"].isna() | df["cycle_time_sec"].isna(), "Null measurement or cycle_time")
 
-    # 5. Filtrar tiempos de ciclo negativos
-    neg_cycle = df["cycle_time_sec"] <= 0
-    if neg_cycle.any():
-        audit_records.append({"rule": "Negative/zero cycle_time_sec", "rejected_rows": int(neg_cycle.sum())})
-        df = df[~neg_cycle].copy()
+    # 5. Filtrar tiempos de ciclo negativos o cero
+    quarantine(df["cycle_time_sec"] <= 0, "Negative/zero cycle_time_sec")
 
-    # 6. Filtrar outliers extremos de sensor (>50% desviación del target)
+    # 6. Filtrar outliers físicos extremos (>50% desviación del target)
     def is_physical_spike(row) -> bool:
         target = STATIONS.get(row["station_id"], {}).get("target_mm")
-        if target is None:
-            return True
-        return abs(row["measurement_mm"] - target) > (target * 0.5)
+        return True if target is None else abs(row["measurement_mm"] - target) > (target * 0.5)
 
-    spike_mask = df.apply(is_physical_spike, axis=1)
-    if spike_mask.any():
-        audit_records.append({"rule": "Extreme sensor spike (>50% dev)", "rejected_rows": int(spike_mask.sum())})
-        df = df[~spike_mask].copy()
+    quarantine(df.apply(is_physical_spike, axis=1), "Extreme sensor spike (>50% dev)")
+
+    # 7. Filtrar outliers estadísticos por estación (|Z-score| > 4.0)
+    z_scores = df.groupby("station_id")["measurement_mm"].transform(
+        lambda s: (s - s.mean()) / s.std(ddof=1) if s.std(ddof=1) > 0 else 0.0
+    )
+    quarantine(z_scores.abs() > 4.0, "Statistical outlier (|Z| > 4.0)")
 
     # Marcar conformidad contra especificaciones (USL / LSL)
     df["usl"] = df["station_id"].map(lambda s: STATIONS[s]["usl"])
@@ -79,8 +81,9 @@ def run_etl(raw_csv: Path = RAW_CSV, db_path: Path = DB_PATH) -> dict:
     df["date"] = df["timestamp"].dt.strftime("%Y-%m-%d")
 
     audit_df = pd.DataFrame(audit_records)
+    quarantine_df = pd.concat(quarantine_frames, ignore_index=True) if quarantine_frames else pd.DataFrame()
 
-    # --- GOLD (Agregados Analíticos) ---
+    # --- GOLD (Agregados Analíticos + PPM + Rolling 3D) ---
     gold_daily = (
         df.groupby(["date", "station_id", "shift"], as_index=False)
         .agg(
@@ -90,13 +93,38 @@ def run_etl(raw_csv: Path = RAW_CSV, db_path: Path = DB_PATH) -> dict:
             std_mm=("measurement_mm", "std"),
             avg_cycle_sec=("cycle_time_sec", "mean"),
         )
+        .sort_values(["station_id", "shift", "date"])
     )
     gold_daily["yield_pct"] = (gold_daily["in_spec_parts"] / gold_daily["total_parts"]) * 100
+    gold_daily["defect_ppm"] = ((gold_daily["total_parts"] - gold_daily["in_spec_parts"]) / gold_daily["total_parts"]) * 1_000_000
+    gold_daily["rolling_3d_yield_pct"] = (
+        gold_daily.groupby(["station_id", "shift"])["yield_pct"]
+        .transform(lambda s: s.rolling(window=3, min_periods=1).mean())
+    )
 
     with sqlite3.connect(db_path) as conn:
         df.to_sql("silver_logs", conn, if_exists="replace", index=False)
         gold_daily.to_sql("gold_station_daily", conn, if_exists="replace", index=False)
         audit_df.to_sql("dq_audit_log", conn, if_exists="replace", index=False)
+        if not quarantine_df.empty:
+            quarantine_df["timestamp"] = quarantine_df["timestamp"].astype(str)
+            quarantine_df.to_sql("quarantine_logs", conn, if_exists="replace", index=False)
+
+    # Generar reporte Markdown automático
+    REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    md_rows = "\n".join(
+        f"| {r['rule']} | {r['rejected_rows']} |" for _, r in audit_df.iterrows()
+    )
+    report_md = (
+        f"# ETL Execution Summary\n\n"
+        f"- **Run Timestamp:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"- **Bronze (Raw):** {total_raw:,} rows\n"
+        f"- **Silver (Clean):** {len(df):,} rows ({len(df)/total_raw*100:.1f}%)\n"
+        f"- **Quarantined:** {total_raw - len(df):,} rows\n\n"
+        f"## Data Quality Audit\n\n"
+        f"| Rule | Rejected Rows |\n|---|---|\n{md_rows}\n"
+    )
+    REPORT_PATH.write_text(report_md, encoding="utf-8")
 
     return {
         "total_raw": total_raw,
