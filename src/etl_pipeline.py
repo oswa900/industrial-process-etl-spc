@@ -5,9 +5,13 @@ Pipeline ETL Medallion (Bronze -> Silver -> Gold) en SQLite.
 - Gold: Agregados diarios por estación/turno con PPM, media móvil 3D y reporte automático.
 """
 
+import logging
 import sqlite3
 from datetime import datetime
 from pathlib import Path
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logger = logging.getLogger(__name__)
 import numpy as np
 import pandas as pd
 
