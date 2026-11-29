@@ -22,3 +22,9 @@ python -m src.generate_raw_logs
 python -m src.etl_pipeline
 python -m streamlit run app.py
 ```
+
+## Testing
+
+```bash
+python -m unittest discover -s tests -v
+```
