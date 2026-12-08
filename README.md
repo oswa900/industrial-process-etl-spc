@@ -1,5 +1,7 @@
 # Industrial Process Digitalization & SPC Analytics
 
+[![CI](https://github.com/oswa900/industrial-process-etl-spc/actions/workflows/ci.yml/badge.svg)](https://github.com/oswa900/industrial-process-etl-spc/actions/workflows/ci.yml)
+
 End-to-end **Medallion ETL pipeline (Bronze → Silver → Gold)** and **Statistical Process Control (SPC)** platform built to transform noisy shop-floor logs into actionable quality and process engineering insights.
 
 ## Architecture
